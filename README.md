@@ -1,15 +1,16 @@
 # gococo
 
-A zero-intrusion distributed Go **integration coverage + dynamic execution flow** platform built on Go's official `-cover` (`runtime/coverage`), `-toolexec` compiler proxy, and an integrated **MCP Server** for AI Coding Agents and E2E testing.
+A zero-intrusion distributed Go **integration coverage + dynamic execution flow** platform built on Go's official `-cover` (`runtime/coverage`), `-toolexec` compiler proxy, an integrated **MCP Server**, and an **offline white-box analyzer** for AI Coding Agents and E2E testing.
 
 ## Highlights
 
-- **Zero-Intrusion Build (`gococo build`)**: Uses Go's native `go build -cover -covermode=atomic -toolexec` proxy to inject the runtime agent without touching user source code or `go.mod`. Fully compatible with `//go:embed`, `cgo`, `go.work`, generics, and Go's build cache.
+- **Zero-Intrusion Build (`gococo build` & Drop-in `GO` Wrapper)**: Uses Go's native `go build -cover -covermode=atomic -toolexec` proxy to inject the runtime agent without touching user source code or `go.mod`. Fully compatible with `//go:embed`, `cgo` (`import "C"`, `//go:nosplit`, custom `-tags`/`-ldflags`/`-pgo`), `go.work`, generics, and Go's build cache. Supports `make GO=/path/to/gococo ...` drop-in usage via `GOCOCO_BUILD_*` env vars.
 - **Standard Go Coverage (Pull & Push)**: Uses `runtime/coverage` binary data merged via `go tool covdata textfmt`, producing standard profiles compatible with `go tool cover -func` and `-html`. Works on official Go 1.20+ (no custom Go runtime required).
-- **Dynamic Execution Flow (`--flow`)**: Compile-time AST instrumentation captures deterministic `caller -> callee` edges (including `interface` dynamic dispatch and closures), cross-goroutine `go` spawns (`async: true`), and exact `err != nil` return origins (`first_error`).
-- **E2E Test Case Isolation (`X-Test-ID`)**: Automatically extracts `X-Test-ID` from `*http.Request` handlers and propagates it across spawned goroutines.
-- **Real-time SSE & AI-Ready APIs**: Stream live events via `GET /gococo/flow/stream`, query compact diagnostic summaries / Mermaid diagrams, and export `test_impact` (`test_id -> executed functions`) for precision regression testing.
-- **Built-in MCP Server (`gococo mcp`)**: Zero-dependency stdio JSON-RPC 2.0 MCP server so AI Coding Agents can diagnose E2E failures, locate coverage gaps, and select impacted tests directly.
+- **Dynamic Execution Flow (`--flow`)**: Compile-time AST instrumentation captures deterministic `caller -> callee` edges (including `interface` dynamic dispatch and closures), cross-goroutine `go` spawns (`async: true`), and exact `err != nil` return origins (`first_error`), with `--min-func-lines` filtering to suppress tiny getter/helper noise.
+- **HTTP & gRPC Test Case Isolation**: Automatically extracts `X-Test-ID` from `*http.Request` handlers and `x-test-id` / W3C OTel `traceparent` from gRPC `context.Context` (pure Go stdlib, zero gRPC dependency), propagating across spawned goroutines.
+- **High-Throughput Batched SSE & O(1) Ring Buffer**: Periodic + size-triggered batched SSE (`mode=batch&batch_size=1000&flush_ms=100`) with configurable channel buffering (`buf_size=131072`) for lossless streaming under heavy E2E load (`stream_dropped_events = 0`).
+- **Offline White-Box Analyzer (`gococo analyze`)**: Cross-joins SSE event streams and coverage profiles to surface **tracing-blind & pprof-blind** signals: swallowed/double-wrapped errors, background context leakage, 0%-coverage feature blind spots, and `<25%` Hit-but-Bailed AI test-generation targets.
+- **Built-in MCP Server (`gococo mcp`) & Agent Skill**: Zero-dependency stdio JSON-RPC 2.0 MCP server plus a bundled Agent Skill at [.agents/skills/gococo/SKILL.md](.agents/skills/gococo/SKILL.md).
 
 ---
 
@@ -19,6 +20,8 @@ A zero-intrusion distributed Go **integration coverage + dynamic execution flow*
 
 ```bash
 make build-cli build-server
+# Or build a static CLI binary suitable for Linux build containers:
+CGO_ENABLED=0 go build -o gococo ./cmd/gococo
 ```
 
 ### 2. Zero-Intrusion Build for Your Service
@@ -26,8 +29,19 @@ make build-cli build-server
 No changes to your project's source code or `go.mod` are required:
 
 ```bash
-# Coverage + dynamic execution flow for your module packages
-./gococo build --flow --flow-pkg=myorg/myrepo -o myservice ./cmd/server
+# Direct CLI usage
+./gococo build \
+  --flow \
+  --flow-pkg=myorg/myrepo/internal/api \
+  --min-func-lines=5 \
+  -o myservice ./cmd/server
+
+# Or drop-in Makefile replacement (zero Makefile edits)
+GOCOCO_RUNTIME_DIR=/path/to/gococo \
+GOCOCO_BUILD_FLOW=1 \
+GOCOCO_BUILD_FLOW_PKG="myorg/myrepo/internal/api" \
+GOCOCO_BUILD_MIN_FUNC_LINES=5 \
+make build-go GO=/path/to/gococo/gococo
 ```
 
 ### 3. Run Central Server & Instrumented Service
@@ -45,24 +59,25 @@ curl -X POST http://localhost:8080/api/services/register \
   -d '{"name":"myservice","url":"http://localhost:6060/gococo"}'
 ```
 
-### 4. Run E2E Requests with `X-Test-ID` & Inspect Results
+### 4. Run E2E Tests, Stream Batched SSE & Analyze Results
 
 ```bash
-# Tag E2E requests with X-Test-ID
+# Optional: collect all live events losslessly via batched SSE
+curl -sN "http://localhost:6060/gococo/flow/stream?mode=batch&batch_size=1000&flush_ms=100&buf_size=131072" \
+  | gzip -1 > /tmp/e2e_flow.sse.gz &
+
+# Tag HTTP requests with X-Test-ID (or gRPC metadata with x-test-id / traceparent)
 curl -H "X-Test-ID: tc-checkout-fail" http://localhost:8081/checkout?sku=out-of-stock
 
-# Stream real-time execution flow (SSE)
-curl -N "http://localhost:6060/gococo/flow/stream?test_id=tc-checkout-fail"
-
-# Get AI-compact diagnostic summary (or format=mermaid / json)
+# Query compact AI diagnostic summary (format=text | mermaid | json)
 curl "http://localhost:6060/gococo/flow/summary?test_id=tc-checkout-fail&format=text"
 
-# Get cross-service flow summary & test_impact mapping
-curl "http://localhost:8080/api/flow/summary"
+# Pull merged coverage profile
+curl http://localhost:8080/api/coverage/merge > /tmp/coverage.txt
+go tool cover -func=/tmp/coverage.txt
 
-# Get merged coverage profile
-curl http://localhost:8080/api/coverage/merge > coverage.txt
-go tool cover -func=coverage.txt
+# Run offline white-box analyzer (tracing-blind errors + coverage blind spots)
+./gococo analyze --sse /tmp/e2e_flow.sse.gz --cov /tmp/coverage.txt --pkg internal/
 ```
 
 ### 5. Connect an AI Coding Agent via MCP
@@ -90,9 +105,9 @@ Available MCP tools:
 - `GET /gococo` — Binary coverage snapshot (`meta` + `counters`)
 - `POST /gococo/clear` — Clear coverage counters
 - `GET /gococo/health` — Health check & flow status
-- `GET /gococo/flow?test_id=...` — Execution flow JSON snapshot
+- `GET /gococo/flow?test_id=...` — Execution flow JSON snapshot (`edges`, `events`, `errors`, `evicted_events`, `stream_dropped_events`)
 - `GET /gococo/flow/summary?test_id=...&format=json|mermaid|text` — Compact diagnostic summary
-- `GET /gococo/flow/stream?test_id=...` — Real-time SSE event stream
+- `GET /gococo/flow/stream?test_id=...&mode=batch&batch_size=512&flush_ms=100&buf_size=65536` — Periodic + batched SSE stream
 - `POST /gococo/flow/toggle` — `{"enabled": true|false}` dynamic toggle
 - `POST /gococo/flow/clear` — Clear execution flow records
 
@@ -107,6 +122,8 @@ Available MCP tools:
 
 ## Configuration (Environment Variables)
 
+### Runtime Agent (`GOCOCO_*`)
+
 | Variable | Description | Default |
 | --- | --- | --- |
 | `GOCOCO_ENABLED` | Enable/disable gococo agent | `true` |
@@ -119,7 +136,20 @@ Available MCP tools:
 | `GOCOCO_PUSH_INTERVAL` | Polling interval for push mode | `100ms` |
 | `GOCOCO_SERVICE_NAME` | Service identifier for push mode | `service-<port>` |
 
+### Compile-Time Wrapper (`GOCOCO_BUILD_*` for Drop-in `GO=gococo`)
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `GOCOCO_RUNTIME_DIR` | Path to gococo module root | auto-detected |
+| `GOCOCO_BUILD_FLOW` | Enable `--flow` instrumentation (`1`/`true`) | `false` |
+| `GOCOCO_BUILD_FLOW_PKG` | Comma-separated package prefixes to instrument | `main` |
+| `GOCOCO_BUILD_MIN_FUNC_LINES` | Skip instrumenting functions shorter than N lines | `0` |
+
 ---
+
+## AI Agent Skill
+
+This repository ships a ready-to-use Agent Skill at [.agents/skills/gococo/SKILL.md](.agents/skills/gococo/SKILL.md) teaching AI coding agents how to build Go/CGO services with `gococo`, stream batched SSE events, run `gococo analyze`, and diagnose E2E runs via `gococo mcp`.
 
 ## Phase Design Docs & Test Reports
 
@@ -128,6 +158,7 @@ Available MCP tools:
 - **Phase 3 (Dynamic Execution Flow Engine)**: [Design](doc/phases/phase3_dynamic_flow.md) | [Test Report](doc/reports/phase3_test_report.md)
 - **Phase 4 (Realtime SSE, `X-Test-ID` & AI/E2E APIs)**: [Design](doc/phases/phase4_realtime_ai_e2e.md) | [Test Report](doc/reports/phase4_test_report.md)
 - **Phase 5 (`gococo mcp` Server for AI Agents)**: [Design](doc/phases/phase5_mcp_ai_agent.md) | [Test Report](doc/reports/phase5_test_report.md)
+- **Phase 6 (CGO Multi-Service & MCP Subprocess E2E)**: [Test Report](doc/reports/phase6_cgo_mcp_e2e_report.md)
 
 ## Requirements
 
