@@ -1,12 +1,14 @@
-# Binaries for programs and plugins
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
+# Binaries in repo root and examples
+/gococo
+/gococo-server
+/gococo-toolexec
+/test_watcher
+/examples/service1/service1
+/examples/service2/service2
+/examples/push_demo/service/service
 
-# Test binary, built with `go test -c`
-*.test
-
-# Output of the go coverage tool, specifically when used with LiteIDE
+# Coverage & temp artifacts
+coverage.txt
+coverage.html
+*.cov
 *.out

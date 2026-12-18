@@ -1,0 +1,210 @@
+package toolexec
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/gococo/gococo/flow"
+)
+
+// CompileArgs holds parsed flags of interest from a `compile` or `link` invocation.
+type CompileArgs struct {
+	PkgPath       string
+	ImportCfgPath string
+	ImportCfgIdx  int  // index of the value (or combined flag) in args
+	ImportCfgEq   bool // true if flag was -importcfg=path
+	IsVersion     bool
+	GoFiles       []string
+}
+
+// ParseToolArgs inspects tool arguments for -p, -importcfg, -V=full, and .go source files.
+func ParseToolArgs(args []string) CompileArgs {
+	var parsed CompileArgs
+	parsed.ImportCfgIdx = -1
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-V=full" || arg == "-V":
+			parsed.IsVersion = true
+		case arg == "-p" && i+1 < len(args):
+			parsed.PkgPath = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "-p="):
+			parsed.PkgPath = strings.TrimPrefix(arg, "-p=")
+		case arg == "-importcfg" && i+1 < len(args):
+			parsed.ImportCfgPath = args[i+1]
+			parsed.ImportCfgIdx = i + 1
+			parsed.ImportCfgEq = false
+			i++
+		case strings.HasPrefix(arg, "-importcfg="):
+			parsed.ImportCfgPath = strings.TrimPrefix(arg, "-importcfg=")
+			parsed.ImportCfgIdx = i
+			parsed.ImportCfgEq = true
+		case strings.HasSuffix(arg, ".go") && !strings.HasPrefix(arg, "-"):
+			parsed.GoFiles = append(parsed.GoFiles, arg)
+		}
+	}
+	return parsed
+}
+
+// RunProxy executes a Go toolchain command intercepted via `-toolexec`.
+func RunProxy(tool string, args []string) error {
+	cfg, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+
+	toolName := strings.TrimSuffix(filepath.Base(tool), ".exe")
+	parsed := ParseToolArgs(args)
+
+	// 1. Handle version query (-V=full) so Go build cache keys include gococo config hash.
+	if parsed.IsVersion {
+		return runVersionQuery(tool, args, cfg.ConfigHash)
+	}
+
+	switch toolName {
+	case "compile":
+		return handleCompile(tool, args, parsed, cfg)
+	case "link":
+		return handleLink(tool, args, parsed, cfg)
+	default:
+		return execPassThrough(tool, args)
+	}
+}
+
+func runVersionQuery(tool string, args []string, configHash string) error {
+	cmd := exec.Command(tool, args...)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	out := strings.TrimRight(stdout.String(), "\r\n")
+	fmt.Fprintf(os.Stdout, "%s gococo=%s\n", out, configHash)
+	return nil
+}
+
+func handleCompile(tool string, args []string, parsed CompileArgs, cfg *ProxyConfig) error {
+	if parsed.ImportCfgPath == "" || len(parsed.GoFiles) == 0 {
+		return execPassThrough(tool, args)
+	}
+
+	isMain := parsed.PkgPath == "main"
+	doFlow := ShouldInstrumentFlow(parsed.PkgPath, cfg)
+
+	if !isMain && !doFlow {
+		return execPassThrough(tool, args)
+	}
+
+	newArgs := make([]string, len(args))
+	copy(newArgs, args)
+
+	tmpWorkDir := filepath.Dir(parsed.ImportCfgPath)
+	needImportCfgAugment := isMain
+
+	// 1. Optional Phase 3 dynamic execution flow AST instrumentation for target packages.
+	if doFlow {
+		var allMetas []flow.FuncMeta
+		var pkgName string
+		anyModified := false
+
+		for i, arg := range newArgs {
+			if !strings.HasSuffix(arg, ".go") || strings.HasPrefix(arg, "-") {
+				continue
+			}
+			// Skip Go's own coverage-generated and CGO-generated files.
+			base := filepath.Base(arg)
+			if strings.HasPrefix(base, "_cover") ||
+				strings.HasPrefix(base, "__gococo_") ||
+				strings.HasPrefix(base, "_cgo_") ||
+				strings.HasSuffix(base, ".cgo1.go") ||
+				strings.HasSuffix(base, ".cgo2.go") {
+				continue
+			}
+			instPath, pName, metas, modified, err := InstrumentFileForFlow(arg, parsed.PkgPath, tmpWorkDir, cfg.MinFuncLines)
+			if err != nil {
+				return fmt.Errorf("flow instrumentation failed for %s: %w", arg, err)
+			}
+			if pkgName == "" && pName != "" {
+				pkgName = pName
+			}
+			if modified {
+				newArgs[i] = instPath
+				allMetas = append(allMetas, metas...)
+				anyModified = true
+			}
+		}
+
+		if anyModified {
+			needImportCfgAugment = true
+			if pkgName == "" {
+				pkgName = filepath.Base(parsed.PkgPath)
+			}
+			metaFile, err := WriteFlowMetaFile(pkgName, allMetas, tmpWorkDir)
+			if err != nil {
+				return fmt.Errorf("failed to write flow meta file: %w", err)
+			}
+			newArgs = append(newArgs, metaFile)
+		}
+	}
+
+	// 2. Augment importcfg if either main injection or flow instrumentation occurred.
+	if needImportCfgAugment {
+		augImportCfg := filepath.Join(tmpWorkDir, "gococo-compile.importcfg")
+		if err := AugmentImportCfg(parsed.ImportCfgPath, cfg.RuntimePackages, augImportCfg); err != nil {
+			return err
+		}
+		if parsed.ImportCfgEq {
+			newArgs[parsed.ImportCfgIdx] = "-importcfg=" + augImportCfg
+		} else {
+			newArgs[parsed.ImportCfgIdx] = augImportCfg
+		}
+	}
+
+	// 3. Inject blank import of github.com/gococo/gococo into main package.
+	if isMain {
+		injectFile := filepath.Join(tmpWorkDir, "__gococo_inject.go")
+		injectSrc := "// Code generated by gococo-toolexec. DO NOT EDIT.\npackage main\n\nimport _ \"github.com/gococo/gococo\"\n"
+		if err := os.WriteFile(injectFile, []byte(injectSrc), 0644); err != nil {
+			return fmt.Errorf("failed to write synthetic inject file: %w", err)
+		}
+		newArgs = append(newArgs, injectFile)
+	}
+
+	return execPassThrough(tool, newArgs)
+}
+
+func handleLink(tool string, args []string, parsed CompileArgs, cfg *ProxyConfig) error {
+	if parsed.ImportCfgPath == "" || len(cfg.RuntimePackages) == 0 {
+		return execPassThrough(tool, args)
+	}
+
+	newArgs := make([]string, len(args))
+	copy(newArgs, args)
+
+	augImportCfg := filepath.Join(filepath.Dir(parsed.ImportCfgPath), "gococo-link.importcfg")
+	if err := AugmentImportCfg(parsed.ImportCfgPath, cfg.RuntimePackages, augImportCfg); err != nil {
+		return err
+	}
+	if parsed.ImportCfgEq {
+		newArgs[parsed.ImportCfgIdx] = "-importcfg=" + augImportCfg
+	} else {
+		newArgs[parsed.ImportCfgIdx] = augImportCfg
+	}
+
+	return execPassThrough(tool, newArgs)
+}
+
+func execPassThrough(tool string, args []string) error {
+	cmd := exec.Command(tool, args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
