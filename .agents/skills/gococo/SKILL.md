@@ -56,6 +56,8 @@ make build-go GO=/path/to/gococo
 ```
 
 > **Tip**: Always set `--min-func-lines=5` (or `GOCOCO_BUILD_MIN_FUNC_LINES=5`) on large codebases to skip tiny 1-4 line helpers/getters and reduce runtime event volume by ~35-40%.
+>
+> **Native C/C++/Rust Coverage**: Add `--native-cov=gcov` (or `llvm`, env `GOCOCO_BUILD_NATIVE_COV`) to collect C/C++/Rust coverage online without restarting via `GET /gococo/native` (for external `.so` libs built by CMake, link with `-Wl,-u,__gcov_dump -Wl,-u,__gcov_reset` for GCC or `-Wl,-u,__llvm_profile_write_file -Wl,-u,__llvm_profile_reset_counters` for LLVM/Rust).
 
 ### 3. Run Service, Register & Clear Baseline
 

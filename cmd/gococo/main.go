@@ -84,6 +84,7 @@ Gococo build flags (also configurable via env vars for drop-in Makefile usage):
   --flow                  Enable dynamic execution flow instrumentation (env: GOCOCO_BUILD_FLOW=1)
   --flow-pkg <prefix>     Package prefix to instrument for flow, repeatable (env: GOCOCO_BUILD_FLOW_PKG=a,b)
   --min-func-lines <N>    Skip instrumenting functions shorter than N lines (env: GOCOCO_BUILD_MIN_FUNC_LINES)
+  --native-cov <mode>     Inject CGO native coverage flags: gcov | llvm (env: GOCOCO_BUILD_NATIVE_COV)
 
 Gococo mcp flags:
   --server <url>        Central gococo-server URL (env: GOCOCO_SERVER, default: http://127.0.0.1:8080)`)
@@ -184,6 +185,7 @@ func runBuild(args []string) error {
 			minFuncLines = n
 		}
 	}
+	nativeCov := strings.ToLower(strings.TrimSpace(os.Getenv("GOCOCO_BUILD_NATIVE_COV")))
 
 	var goBuildArgs []string
 	var runtimeExtraFlags []string
@@ -214,6 +216,11 @@ func runBuild(args []string) error {
 			if n, err := strconv.Atoi(strings.TrimPrefix(arg, "--min-func-lines=")); err == nil && n >= 0 {
 				minFuncLines = n
 			}
+		case arg == "--native-cov" && i+1 < len(args):
+			nativeCov = strings.ToLower(strings.TrimSpace(args[i+1]))
+			i++
+		case strings.HasPrefix(arg, "--native-cov="):
+			nativeCov = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--native-cov=")))
 		default:
 			if arg == "-cover" || strings.HasPrefix(arg, "-cover=") {
 				hasCover = true
@@ -231,6 +238,11 @@ func runBuild(args []string) error {
 	selfBin, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to locate gococo executable: %w", err)
+	}
+
+	if nativeCov != "" {
+		// Ensure runtime packages (agent/native_linux_cgo.go) are prepared with CGO_ENABLED=1.
+		_ = os.Setenv("CGO_ENABLED", "1")
 	}
 
 	pkgsToPrepare := []string{"github.com/gococo/gococo"}
@@ -275,6 +287,52 @@ func runBuild(args []string) error {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = append(os.Environ(), fmt.Sprintf("%s=%s", toolexec.EnvConfigPath, cfgPath))
+	env := append(os.Environ(), fmt.Sprintf("%s=%s", toolexec.EnvConfigPath, cfgPath))
+	if nativeCov != "" {
+		var err error
+		env, err = appendNativeCovEnv(env, nativeCov)
+		if err != nil {
+			return err
+		}
+	}
+	cmd.Env = env
 	return cmd.Run()
+}
+
+func appendNativeCovEnv(env []string, mode string) ([]string, error) {
+	var cFlags, ldFlags string
+	switch mode {
+	case "gcov":
+		cFlags = "--coverage -fprofile-update=atomic"
+		ldFlags = "--coverage -Wl,-u,__gcov_dump -Wl,-u,__gcov_reset -Wl,--export-dynamic"
+	case "llvm":
+		cFlags = "-fprofile-instr-generate -fcoverage-mapping"
+		ldFlags = "-fprofile-instr-generate -Wl,-u,__llvm_profile_write_file -Wl,-u,__llvm_profile_reset_counters -Wl,--export-dynamic"
+	default:
+		return nil, fmt.Errorf("unsupported --native-cov mode %q (expected gcov or llvm)", mode)
+	}
+
+	env = setOrAppendEnv(env, "CGO_ENABLED", "1", false)
+	env = setOrAppendEnv(env, "CGO_CFLAGS", cFlags, true)
+	env = setOrAppendEnv(env, "CGO_CXXFLAGS", cFlags, true)
+	env = setOrAppendEnv(env, "CGO_LDFLAGS", ldFlags, true)
+	return env, nil
+}
+
+func setOrAppendEnv(env []string, key, val string, appendMode bool) []string {
+	prefix := key + "="
+	for i, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			if appendMode {
+				cur := strings.TrimPrefix(kv, prefix)
+				if cur != "" {
+					env[i] = prefix + cur + " " + val
+					return env
+				}
+			}
+			env[i] = prefix + val
+			return env
+		}
+	}
+	return append(env, prefix+val)
 }
