@@ -81,7 +81,74 @@ go tool cover -func=/tmp/coverage.txt
 ./gococo analyze --sse /tmp/e2e_flow.sse.gz --cov /tmp/coverage.txt --pkg internal/
 ```
 
-### 5. Connect an AI Coding Agent via MCP
+### 5. Native C / C++ / Rust Coverage (CGO, Optional)
+
+Native CGO coverage is **disabled by default** (zero overhead on C/C++/Rust code, pure-Go `CGO_ENABLED=0` builds stay dependency-free). Enable it on demand with `--native-cov=gcov` (GCC) or `--native-cov=llvm` (Clang / Rust):
+
+#### A. Inline C/C++ in CGO Packages (`import "C"`)
+
+```bash
+# Direct CLI (injects coverage + symbol retention flags automatically)
+./gococo build --native-cov=gcov -o myservice ./cmd/server
+
+# Drop-in Makefile wrapper
+GOCOCO_RUNTIME_DIR=/path/to/gococo \
+GOCOCO_BUILD_NATIVE_COV=gcov \
+make build-go GO=/path/to/gococo/gococo
+```
+
+#### B. External Pre-Compiled `.so` Libraries (CMake / Makefile / Cargo)
+
+Compile your external shared libraries with coverage and retain the dump/reset symbols so `gococo` can discover them across all loaded `.so` objects via `dl_iterate_phdr` + `dlsym`:
+
+- **GCC (C / C++)**:
+  ```bash
+  # Compile flags
+  --coverage -fprofile-abs-path -fprofile-update=atomic
+  # Link flags (prevent static libgcov.a from stripping dump/reset symbols)
+  --coverage -Wl,-u,__gcov_dump -Wl,-u,__gcov_reset
+  ```
+- **Clang (C / C++)**:
+  ```bash
+  # Compile flags
+  -fprofile-instr-generate -fcoverage-mapping
+  # Link flags
+  -fprofile-instr-generate -Wl,-u,__llvm_profile_write_file -Wl,-u,__llvm_profile_reset_counters
+  ```
+- **Rust (`cdylib` / `staticlib`)**:
+  ```bash
+  RUSTFLAGS="-C instrument-coverage" cargo build
+  ```
+
+> **Performance tip**: On large C++ services, avoid instrumenting compute-heavy third-party SIMD/math libraries with GCC `-fprofile-update=atomic` (atomic counter increments inside tight loops can slow down hot paths significantly). Scope `--coverage` to your own C/C++ targets, or use Clang LLVM coverage (`--native-cov=llvm`).
+
+#### C. Online Dump, Reset & Decoding (Zero Restart)
+
+```bash
+# 1. Start service with a writable native profile output directory
+GOCOCO_PORT=6060 GCOV_PREFIX=/tmp/gcov-out ./myservice
+# (For Clang/Rust: LLVM_PROFILE_FILE=/tmp/llvm-out/cov-%p.profraw)
+
+# 2. Clear startup baseline (resets BOTH Go and C/C++/Rust counters)
+curl -sf -X POST http://127.0.0.1:6060/gococo/clear
+rm -rf /tmp/gcov-out/*
+
+# 3. Run your E2E test suite...
+
+# 4. Trigger online dump without stopping the service
+curl -sf "http://127.0.0.1:6060/gococo/native?dir=/tmp/gcov-out" > /tmp/native_dump.json
+
+# 5. Decode GCC .gcda + .gcno with matching gcov / lcov
+cp -a /tmp/gcov-out/<build_dir>/. <build_dir>/
+lcov --capture --directory <build_dir> --gcov-tool gcov --ignore-errors gcov,source --output-file native_e2e.info
+lcov --summary native_e2e.info
+# Optional: union E2E coverage with unit-test LCOV report
+lcov -a native_ut.info -a native_e2e.info -o native_combined.info
+
+# (For Clang/Rust: llvm-profdata merge -sparse /tmp/llvm-out/*.profraw -o cov.profdata && llvm-cov report ./libcore.so -instr-profile=cov.profdata)
+```
+
+### 6. Connect an AI Coding Agent via MCP
 
 Configure your MCP client to run:
 
