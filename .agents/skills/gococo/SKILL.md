@@ -1,12 +1,13 @@
 ---
 name: gococo
 description: >-
-  Zero-intrusion Go white-box E2E testing, integration coverage, dynamic execution
-  flow tracing, and offline diagnostic analysis using gococo. Use when instrumenting
-  Go/CGO services without modifying source or go.mod, collecting batched SSE execution
-  flows, isolating E2E tests via HTTP X-Test-ID or gRPC x-test-id/traceparent, running
-  `gococo analyze` to find tracing-blind bugs and coverage blind spots, or connecting
-  an AI agent via `gococo mcp`.
+  Zero-intrusion Go & CGO (C/C++/Rust) white-box E2E testing, integration coverage,
+  native gcov/llvm online dump, dynamic execution flow tracing, and offline diagnostic
+  analysis using gococo. Use when instrumenting Go/CGO services without modifying source
+  or go.mod, collecting C/C++/Rust coverage via `--native-cov=gcov|llvm` and
+  `/gococo/native`, collecting batched SSE execution flows, isolating E2E tests via
+  HTTP X-Test-ID or gRPC x-test-id/traceparent, running `gococo analyze` to find
+  tracing-blind bugs and coverage blind spots, or connecting an AI agent via `gococo mcp`.
 ---
 
 # gococo White-Box E2E & Execution Flow Skill
@@ -56,6 +57,38 @@ make build-go GO=/path/to/gococo
 ```
 
 > **Tip**: Always set `--min-func-lines=5` (or `GOCOCO_BUILD_MIN_FUNC_LINES=5`) on large codebases to skip tiny 1-4 line helpers/getters and reduce runtime event volume by ~35-40%.
+
+### 2b. Optional: Native C / C++ / Rust Coverage (CGO)
+
+Native CGO coverage is **OFF by default** (zero C/C++ overhead). Turn it on when you also need line/function coverage for underlying C/C++/Rust code:
+
+1. **Build external `.so` libs with coverage + symbol retention**:
+   - **GCC (C/C++)**: compile with `--coverage -fprofile-abs-path -fprofile-update=atomic`, link with `--coverage -Wl,-u,__gcov_dump -Wl,-u,__gcov_reset`.
+   - **Clang (C/C++)**: compile with `-fprofile-instr-generate -fcoverage-mapping`, link with `-fprofile-instr-generate -Wl,-u,__llvm_profile_write_file -Wl,-u,__llvm_profile_reset_counters`.
+   - **Rust**: `RUSTFLAGS="-C instrument-coverage" cargo build`.
+   - *Performance tip*: Scope GCC `-fprofile-update=atomic` to first-party C/C++ directories and exclude hot third-party SIMD/compute libraries (or prefer Clang `--native-cov=llvm`).
+2. **Build Go binary with `--native-cov=gcov` (or `llvm`)**:
+   ```bash
+   GOCOCO_RUNTIME_DIR=/path/to/gococo \
+   GOCOCO_BUILD_NATIVE_COV=gcov \
+   make build-go GO=/path/to/gococo/gococo
+   ```
+3. **Run, clear startup baseline, dump online & decode (no restart)**:
+   ```bash
+   # Start with writable output directory
+   GOCOCO_PORT=6060 GCOV_PREFIX=/tmp/gcov-out ./myservice
+
+   # Reset Go + native counters before E2E tests
+   curl -sf -X POST http://127.0.0.1:6060/gococo/clear && rm -rf /tmp/gcov-out/*
+
+   # After E2E tests, trigger online dump via dl_iterate_phdr + dlsym
+   curl -sf "http://127.0.0.1:6060/gococo/native?dir=/tmp/gcov-out" > /tmp/native_dump.json
+
+   # Decode with matching gcov/lcov (ensure gcov version matches GCC build compiler)
+   cp -a /tmp/gcov-out/<build_dir>/. <build_dir>/
+   lcov --capture --directory <build_dir> --gcov-tool gcov --ignore-errors gcov,source -o native_e2e.info
+   lcov --summary native_e2e.info
+   ```
 
 ### 3. Run Service, Register & Clear Baseline
 

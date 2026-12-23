@@ -5,6 +5,7 @@ A zero-intrusion distributed Go **integration coverage + dynamic execution flow*
 ## Highlights
 
 - **Zero-Intrusion Build (`gococo build` & Drop-in `GO` Wrapper)**: Uses Go's native `go build -cover -covermode=atomic -toolexec` proxy to inject the runtime agent without touching user source code or `go.mod`. Fully compatible with `//go:embed`, `cgo` (`import "C"`, `//go:nosplit`, custom `-tags`/`-ldflags`/`-pgo`), `go.work`, generics, and Go's build cache. Supports `make GO=/path/to/gococo ...` drop-in usage via `GOCOCO_BUILD_*` env vars.
+- **Native CGO Coverage (`--native-cov=gcov|llvm`)**: Online, zero-restart dump and reset of **C / C++ / Rust** coverage counters across the main binary and all loaded `.so` shared libraries via `dl_iterate_phdr` + `dlsym` (`GET /gococo/native`, `POST /gococo/native/clear`, plus unified `POST /gococo/clear`). Pure-Go (`CGO_ENABLED=0`) builds remain 100% dependency-free.
 - **Standard Go Coverage (Pull & Push)**: Uses `runtime/coverage` binary data merged via `go tool covdata textfmt`, producing standard profiles compatible with `go tool cover -func` and `-html`. Works on official Go 1.20+ (no custom Go runtime required).
 - **Dynamic Execution Flow (`--flow`)**: Compile-time AST instrumentation captures deterministic `caller -> callee` edges (including `interface` dynamic dispatch and closures), cross-goroutine `go` spawns (`async: true`), and exact `err != nil` return origins (`first_error`), with `--min-func-lines` filtering to suppress tiny getter/helper noise.
 - **HTTP & gRPC Test Case Isolation**: Automatically extracts `X-Test-ID` from `*http.Request` handlers and `x-test-id` / W3C OTel `traceparent` from gRPC `context.Context` (pure Go stdlib, zero gRPC dependency), propagating across spawned goroutines.
@@ -80,7 +81,74 @@ go tool cover -func=/tmp/coverage.txt
 ./gococo analyze --sse /tmp/e2e_flow.sse.gz --cov /tmp/coverage.txt --pkg internal/
 ```
 
-### 5. Connect an AI Coding Agent via MCP
+### 5. Native C / C++ / Rust Coverage (CGO, Optional)
+
+Native CGO coverage is **disabled by default** (zero overhead on C/C++/Rust code, pure-Go `CGO_ENABLED=0` builds stay dependency-free). Enable it on demand with `--native-cov=gcov` (GCC) or `--native-cov=llvm` (Clang / Rust):
+
+#### A. Inline C/C++ in CGO Packages (`import "C"`)
+
+```bash
+# Direct CLI (injects coverage + symbol retention flags automatically)
+./gococo build --native-cov=gcov -o myservice ./cmd/server
+
+# Drop-in Makefile wrapper
+GOCOCO_RUNTIME_DIR=/path/to/gococo \
+GOCOCO_BUILD_NATIVE_COV=gcov \
+make build-go GO=/path/to/gococo/gococo
+```
+
+#### B. External Pre-Compiled `.so` Libraries (CMake / Makefile / Cargo)
+
+Compile your external shared libraries with coverage and retain the dump/reset symbols so `gococo` can discover them across all loaded `.so` objects via `dl_iterate_phdr` + `dlsym`:
+
+- **GCC (C / C++)**:
+  ```bash
+  # Compile flags
+  --coverage -fprofile-abs-path -fprofile-update=atomic
+  # Link flags (prevent static libgcov.a from stripping dump/reset symbols)
+  --coverage -Wl,-u,__gcov_dump -Wl,-u,__gcov_reset
+  ```
+- **Clang (C / C++)**:
+  ```bash
+  # Compile flags
+  -fprofile-instr-generate -fcoverage-mapping
+  # Link flags
+  -fprofile-instr-generate -Wl,-u,__llvm_profile_write_file -Wl,-u,__llvm_profile_reset_counters
+  ```
+- **Rust (`cdylib` / `staticlib`)**:
+  ```bash
+  RUSTFLAGS="-C instrument-coverage" cargo build
+  ```
+
+> **Performance tip**: On large C++ services, avoid instrumenting compute-heavy third-party SIMD/math libraries with GCC `-fprofile-update=atomic` (atomic counter increments inside tight loops can slow down hot paths significantly). Scope `--coverage` to your own C/C++ targets, or use Clang LLVM coverage (`--native-cov=llvm`).
+
+#### C. Online Dump, Reset & Decoding (Zero Restart)
+
+```bash
+# 1. Start service with a writable native profile output directory
+GOCOCO_PORT=6060 GCOV_PREFIX=/tmp/gcov-out ./myservice
+# (For Clang/Rust: LLVM_PROFILE_FILE=/tmp/llvm-out/cov-%p.profraw)
+
+# 2. Clear startup baseline (resets BOTH Go and C/C++/Rust counters)
+curl -sf -X POST http://127.0.0.1:6060/gococo/clear
+rm -rf /tmp/gcov-out/*
+
+# 3. Run your E2E test suite...
+
+# 4. Trigger online dump without stopping the service
+curl -sf "http://127.0.0.1:6060/gococo/native?dir=/tmp/gcov-out" > /tmp/native_dump.json
+
+# 5. Decode GCC .gcda + .gcno with matching gcov / lcov
+cp -a /tmp/gcov-out/<build_dir>/. <build_dir>/
+lcov --capture --directory <build_dir> --gcov-tool gcov --ignore-errors gcov,source --output-file native_e2e.info
+lcov --summary native_e2e.info
+# Optional: union E2E coverage with unit-test LCOV report
+lcov -a native_ut.info -a native_e2e.info -o native_combined.info
+
+# (For Clang/Rust: llvm-profdata merge -sparse /tmp/llvm-out/*.profraw -o cov.profdata && llvm-cov report ./libcore.so -instr-profile=cov.profdata)
+```
+
+### 6. Connect an AI Coding Agent via MCP
 
 Configure your MCP client to run:
 
@@ -103,7 +171,9 @@ Available MCP tools:
 ### Agent Endpoints (default `:6060/gococo`)
 
 - `GET /gococo` — Binary coverage snapshot (`meta` + `counters`)
-- `POST /gococo/clear` — Clear coverage counters
+- `GET /gococo/native?dir=...` — Online dump of C/C++/Rust `.gcda` / `.profraw` coverage via `dl_iterate_phdr` + `dlsym`
+- `POST /gococo/clear` — Clear Go + native C/C++/Rust coverage counters
+- `POST /gococo/native/clear` — Clear native C/C++/Rust coverage counters only
 - `GET /gococo/health` — Health check & flow status
 - `GET /gococo/flow?test_id=...` — Execution flow JSON snapshot (`edges`, `events`, `errors`, `evicted_events`, `stream_dropped_events`)
 - `GET /gococo/flow/summary?test_id=...&format=json|mermaid|text` — Compact diagnostic summary
@@ -144,6 +214,8 @@ Available MCP tools:
 | `GOCOCO_BUILD_FLOW` | Enable `--flow` instrumentation (`1`/`true`) | `false` |
 | `GOCOCO_BUILD_FLOW_PKG` | Comma-separated package prefixes to instrument | `main` |
 | `GOCOCO_BUILD_MIN_FUNC_LINES` | Skip instrumenting functions shorter than N lines | `0` |
+| `GOCOCO_BUILD_NATIVE_COV` | Inject CGO native coverage flags (`gcov` or `llvm`) | — |
+| `GOCOCO_NATIVE_COV_DIR` | Runtime directory scanned by `/gococo/native` for `.gcda`/`.profraw` | `GCOV_PREFIX` / cwd |
 
 ---
 
@@ -159,6 +231,7 @@ This repository ships a ready-to-use Agent Skill at [.agents/skills/gococo/SKILL
 - **Phase 4 (Realtime SSE, `X-Test-ID` & AI/E2E APIs)**: [Design](doc/phases/phase4_realtime_ai_e2e.md) | [Test Report](doc/reports/phase4_test_report.md)
 - **Phase 5 (`gococo mcp` Server for AI Agents)**: [Design](doc/phases/phase5_mcp_ai_agent.md) | [Test Report](doc/reports/phase5_test_report.md)
 - **Phase 6 (CGO Multi-Service & MCP Subprocess E2E)**: [Test Report](doc/reports/phase6_cgo_mcp_e2e_report.md)
+- **Phase 7 (Native CGO C/C++/Rust Online Coverage)**: [Design](doc/phases/phase7_native_cgo_coverage.md) | [Test Report](doc/reports/phase7_native_cgo_coverage_report.md)
 
 ## Requirements
 

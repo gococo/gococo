@@ -59,6 +59,10 @@ func (s *Server) registerHandlers() {
 	s.mux.HandleFunc(s.config.Endpoint+"/clear", s.handleClear)
 	s.mux.HandleFunc(s.config.Endpoint+"/health", s.handleHealth)
 
+	// Native C/C++/Rust coverage endpoints (Phase 7)
+	s.mux.HandleFunc(s.config.Endpoint+"/native", s.handleNativeCoverage)
+	s.mux.HandleFunc(s.config.Endpoint+"/native/clear", s.handleNativeClear)
+
 	// Execution flow endpoints (Phase 3 & Phase 4)
 	s.mux.HandleFunc(s.config.Endpoint+"/flow", s.handleFlowSnapshot)
 	s.mux.HandleFunc(s.config.Endpoint+"/flow/summary", s.handleFlowSummary)
@@ -94,8 +98,47 @@ func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	nativeResetCount, nativeBackends := ResetNativeCoverage()
+
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"status": "success", "message": "Coverage data cleared"})
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":          "success",
+		"message":         "Coverage data cleared",
+		"native_reset":    nativeResetCount,
+		"native_backends": nativeBackends,
+	})
+}
+
+func (s *Server) handleNativeCoverage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	scanDir := r.URL.Query().Get("dir")
+	data, err := DumpNativeCoverage(scanDir)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to dump native coverage: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(data)
+}
+
+func (s *Server) handleNativeClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	count, backends := ResetNativeCoverage()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":   "success",
+		"reset":    count,
+		"backends": backends,
+	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
